@@ -1,13 +1,14 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
-import type { InvoiceCustomer } from "@/db/schema";
-import { dShort } from "@/lib/dates";
+import type { InvoiceCustomer, InvoiceLine } from "@/db/schema";
+import { addDaysIso, dShort } from "@/lib/dates";
 import { buildLines, eur, lineSum, totalOf } from "@/lib/invoice-calc";
 import { Icon, api } from "../ui";
 import type { Ctx } from "../types";
 
 type Hit = { src: "hs" | "inv" | "lead"; co: string; domain: string; street: string; zip: string; city: string; contact: string; email: string; salut: string; vat: string };
-type Inv = { id: number; number: string; customer: InvoiceCustomer; item: string; total: number; issueDate: string; dueDate: string; format: string; status: string };
+type Inv = { id: number; number: string; customer: InvoiceCustomer; item: string; total: number; issueDate: string; dueDate: string; format: string; status: string; lines: InvoiceLine[]; serviceEnd: string; leitweg: string; contactId: number | null };
+type Seed = { cust: Hit; f: InvoiceCustomer; plan: string; cycle: "monat" | "jahr"; price: number; start: string; dueDays: number; fmt: "zugferd" | "xrechnung"; leitweg: string; user: number };
 const GRP: Record<string, string> = { hs: "HubSpot", inv: "Frühere Rechnungen", lead: "Leads" };
 const STP: Record<string, string> = { offen: "b", bezahlt: "g", "überfällig": "a", storniert: "" };
 const todayIso = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Berlin" }).format(new Date());
@@ -24,27 +25,39 @@ function parseAddress(s: string) {
 
 export function Rechnungen({ ctx }: { ctx: Ctx }) {
   const { st } = ctx, t = st.tenant!, cfg = t.invoice!;
-  const [tab, setTab] = useState("neu");
+  const [tab, setTab] = useState("neu"), [seed, setSeed] = useState<Seed | null>(null);
   const [hist, setHist] = useState<Inv[]>([]);
   const loadHist = () => api<{ rows: Inv[] }>(`/api/invoices?t=${t.slug}`).then(r => setHist(r.rows)).catch(e => ctx.toast(e.message, { error: true }));
   useEffect(() => { loadHist(); }, [t.slug]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /* Folgerechnung: same plan and price, service period right after the last one; the builder shows it for editing before anything is created */
+  function followUp(h: Inv) {
+    const l = h.lines[0], plan = cfg.plans.find(p => p.label === l?.desc) || cfg.plans.find(p => h.item.startsWith(p.n));
+    if (!plan || !l) { ctx.toast("Tarif der Rechnung nicht erkannt", { error: true }); return; }
+    const c = h.customer, sender = c.sender && t.invoiceContacts.find(u => u.email === c.sender!.email);
+    const days = Math.round((Date.parse(h.dueDate) - Date.parse(h.issueDate)) / 864e5);
+    setSeed({ cust: { src: "inv", co: c.co, domain: c.domain, street: c.street, zip: c.zip, city: c.city, contact: c.attn, email: c.email, salut: c.salut, vat: c.vat }, f: { ...c, sender: undefined },
+      plan: plan.key, cycle: l.qty >= 12 ? "jahr" : "monat", price: l.unit, start: addDaysIso(h.serviceEnd, 1), dueDays: [7, 14, 30].includes(days) ? days : 14,
+      fmt: h.format === "xrechnung" ? "xrechnung" : "zugferd", leitweg: h.leitweg || "", user: h.contactId ?? sender?.id ?? st.me.id });
+    setTab("neu");
+  }
 
   return <div className="inv">
     <div className="top"><button className="btn gh ic mob" onClick={e => { e.stopPropagation(); ctx.openSidebar(); }} aria-label="Menü"><Icon n="menu" /></button><h1>Rechnungen</h1>
       <div className="tabs"><button className={tab === "neu" ? "on" : ""} onClick={() => setTab("neu")}>Neue Rechnung</button>
         <button className={tab === "verlauf" ? "on" : ""} onClick={() => setTab("verlauf")}>Verlauf</button></div>
       <div className="sp" /></div>
-    {tab === "neu" ? <Builder ctx={ctx} cfg={cfg} onCreated={loadHist} /> : <History ctx={ctx} rows={hist} reload={loadHist} />}
+    {tab === "neu" ? <Builder key={seed ? `f${seed.start}${seed.cust.co}` : "n"} ctx={ctx} cfg={cfg} seed={seed} onCreated={loadHist} /> : <History ctx={ctx} rows={hist} reload={loadHist} onFollow={followUp} />}
   </div>;
 }
 
-function Builder({ ctx, cfg, onCreated }: { ctx: Ctx; cfg: NonNullable<Ctx["st"]["tenant"]>["invoice"] & object; onCreated: () => void }) {
+function Builder({ ctx, cfg, seed, onCreated }: { ctx: Ctx; cfg: NonNullable<Ctx["st"]["tenant"]>["invoice"] & object; seed: Seed | null; onCreated: () => void }) {
   const { st } = ctx, t = st.tenant!;
   const [q, setQ] = useState(""), [dd, setDd] = useState(false), [ddI, setDdI] = useState(0), [hits, setHits] = useState<Hit[]>([]);
-  const [cust, setCust] = useState<Hit | null>(null), [f, setF] = useState<InvoiceCustomer>(EMPTY);
-  const [plan, setPlanK] = useState(cfg.plans.find(p => p.key === "premium")?.key || cfg.plans[0].key), [cycle, setCycle] = useState<"monat" | "jahr">("jahr");
-  const [price, setPrice] = useState(String(cfg.plans.find(p => p.key === plan)!.m)), [start, setStart] = useState(todayIso()), [dueDays, setDueDays] = useState(14);
-  const [fmt, setFmt] = useState<"zugferd" | "xrechnung">("zugferd"), [leitweg, setLeitweg] = useState(""), [user, setUser] = useState(st.me.id);
+  const [cust, setCust] = useState<Hit | null>(seed?.cust ?? null), [f, setF] = useState<InvoiceCustomer>(seed?.f ?? EMPTY);
+  const [plan, setPlanK] = useState(seed?.plan ?? (cfg.plans.find(p => p.key === "premium")?.key || cfg.plans[0].key)), [cycle, setCycle] = useState<"monat" | "jahr">(seed?.cycle ?? "jahr");
+  const [price, setPrice] = useState(String(seed?.price ?? cfg.plans.find(p => p.key === plan)!.m).replace(".", ",")), [start, setStart] = useState(seed?.start ?? todayIso()), [dueDays, setDueDays] = useState(seed?.dueDays ?? 14);
+  const [fmt, setFmt] = useState<"zugferd" | "xrechnung">(seed?.fmt ?? "zugferd"), [leitweg, setLeitweg] = useState(seed?.leitweg ?? ""), [user, setUser] = useState(seed?.user ?? st.me.id);
   const [busy, setBusy] = useState<string | null>(null), [imp, setImp] = useState(false), [free, setFree] = useState(""), [manual, setManual] = useState(false);
   const [pdf, setPdf] = useState<string | null>(null);
   const qRef = useRef<HTMLInputElement>(null), timer = useRef<ReturnType<typeof setTimeout>>(undefined), pdfTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
@@ -171,7 +184,7 @@ function Builder({ ctx, cfg, onCreated }: { ctx: Ctx; cfg: NonNullable<Ctx["st"]
   </div>;
 }
 
-function History({ ctx, rows, reload }: { ctx: Ctx; rows: Inv[]; reload: () => void }) {
+function History({ ctx, rows, reload, onFollow }: { ctx: Ctx; rows: Inv[]; reload: () => void; onFollow: (h: Inv) => void }) {
   async function setStatus(r: Inv, status: string) {
     try { await api(`/api/invoices/${r.id}`, { method: "PATCH", body: { status } }); reload(); } catch (e) { ctx.toast((e as Error).message, { error: true }); }
   }
@@ -182,7 +195,8 @@ function History({ ctx, rows, reload }: { ctx: Ctx; rows: Inv[]; reload: () => v
       <td className="num">{dShort(h.issueDate)}</td><td className="num">{dShort(h.dueDate)}</td><td>{h.format === "zugferd" ? "ZUGFeRD" : "XRechnung"}</td>
       <td><span className={`pill lst ${STP[h.status] ?? ""}`}><select value={h.status} onChange={e => setStatus(h, e.target.value)} aria-label="Status">{Object.keys(STP).map(s => <option key={s} value={s}>{s[0].toUpperCase() + s.slice(1)}</option>)}</select></span></td>
       <td className="num ra">{eur(h.total)}</td>
-      <td><a className="btn gh ic" href={`/api/invoices/${h.id}/file`} aria-label="Herunterladen"><Icon n="download" /></a></td>
+      <td><button className="btn gh" onClick={() => onFollow(h)}><Icon n="copy" />Folgerechnung</button>
+        <a className="btn gh ic" href={`/api/invoices/${h.id}/file`} aria-label="Herunterladen"><Icon n="download" /></a></td>
     </tr>) : <tr><td colSpan={9} className="f3" style={{ padding: "32px 0", textAlign: "center" }}>Noch keine Rechnungen.</td></tr>}</tbody>
   </table></div></div></div>;
 }
